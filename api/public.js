@@ -3,7 +3,7 @@ import { supabase } from '../utils/supabase.js';
 // 50 $TGM = 0.05 USD (1 USD = 1,000 $TGM)
 const MIN_REFERRAL_TGM = 50;
 const MIN_REFERRAL_USD = MIN_REFERRAL_TGM / 1000;
-
+ 
 export async function handlePublicDataActions(action, targetId, reqBody) {
     if (action === 'get-global-stats') {
       const [{ count: totalUsers }, { data: withdrawals }, { data: deposits }, { data: statsRow }] = await Promise.all([
