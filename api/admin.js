@@ -1,7 +1,7 @@
 import { supabase } from '../utils/supabase.js';
 import { sendTonAutomated } from '../utils/blockchain.js';
 import { extractTelegramUsername, checkAdminStatusDetailed, ADMIN_IDS, BOT_TOKEN, notifyAdmin } from '../utils/telegram.js';
-
+ 
 const DEFAULT_CUP_RATE = 1000;
 const round4 = (n) => Number(Number(n).toFixed(4));
 const round2 = (n) => Number(Number(n).toFixed(2));
