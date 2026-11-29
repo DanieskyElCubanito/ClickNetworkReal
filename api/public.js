@@ -1,5 +1,9 @@
 import { supabase } from '../utils/supabase.js';
 
+// 50 $TGM = 0.05 USD (1 USD = 1,000 $TGM)
+const MIN_REFERRAL_TGM = 50;
+const MIN_REFERRAL_USD = MIN_REFERRAL_TGM / 1000;
+
 export async function handlePublicDataActions(action, targetId, reqBody) {
     if (action === 'get-global-stats') {
       const [{ count: totalUsers }, { data: withdrawals }, { data: deposits }, { data: statsRow }] = await Promise.all([
@@ -19,9 +23,7 @@ export async function handlePublicDataActions(action, targetId, reqBody) {
               success: true, 
               stats: { 
                   users: totalUsers || 0, 
-                  // 🔥 ECONOMÍA INSTITUCIONAL: Convertimos a $TGM (1 USDT = 1000)
                   withdrawn: Math.floor(totalWithdrawnUsdt * 1000), 
-                  // 🔥 ECONOMÍA INSTITUCIONAL: Convertimos a CRÉDITOS (1 USDT = 1000)
                   deposited: Math.floor(totalDepositedUsdt * 1000), 
                   globalClicks: statsRow?.total_global_clicks || 0, 
                   daysOnline 
@@ -33,7 +35,6 @@ export async function handlePublicDataActions(action, targetId, reqBody) {
     if (action === 'get-leaderboard') {
       let completedRanking = [];
 
-      // 🔥 OPTIMIZACIÓN 1: Limite seguro para evitar desbordamiento temporal
       const { data: allTasksDone } = await supabase.from('user_completed_tasks').select('user_id').limit(5000);
       if (allTasksDone && allTasksDone.length > 0) {
         const taskCounts = {};
@@ -51,12 +52,15 @@ export async function handlePublicDataActions(action, targetId, reqBody) {
         }));
       }
 
-      // 🔥 OPTIMIZACIÓN 2: Lógica de referidos
       let topReferrers = [];
       const { data: tr } = await supabase.from('users').select('id, username').order('referral_earnings', { ascending: false }).limit(10);
       if (tr && tr.length > 0) {
         for (const u of tr) {
-          const { count: activosCount } = await supabase.from('users').select('id', { count: 'exact', head: true }).eq('referred_by', u.id).gte('total_earnings', 0.005);
+          const { count: activosCount } = await supabase
+            .from('users')
+            .select('id', { count: 'exact', head: true })
+            .eq('referred_by', u.id)
+            .gte('total_earnings', MIN_REFERRAL_USD);
           topReferrers.push({ id: u.id, username: u.username || 'Usuario', score: activosCount || 0 });
         }
         topReferrers.sort((a, b) => b.score - a.score);
@@ -85,15 +89,33 @@ export async function handlePublicDataActions(action, targetId, reqBody) {
     }
 
     if (action === 'get-active-event') {
-      const { data: activeEvent } = await supabase.from('events').select('*').eq('status', 'active').maybeSingle();
+      const { data: activeRows, error: evErr } = await supabase
+        .from('events')
+        .select('*')
+        .eq('status', 'active')
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (evErr) {
+        console.error('Error consultando evento activo:', evErr.message);
+        return { status: 200, body: { success: true, activeEvent: null, leaderboard: [] } };
+      }
+
+      const activeEvent = activeRows?.[0] || null;
       if (!activeEvent) return { status: 200, body: { success: true, activeEvent: null, leaderboard: [] } };
 
-      if (new Date().getTime() >= new Date(activeEvent.end_date).getTime()) {
+      if (Date.now() >= new Date(activeEvent.end_date).getTime()) {
         await supabase.from('events').update({ status: 'completed' }).eq('id', activeEvent.id);
         return { status: 200, body: { success: true, activeEvent: null, leaderboard: [] } };
       }
 
-      const { data: participants } = await supabase.from('event_participants').select('user_id, score').eq('event_id', activeEvent.id).order('score', { ascending: false }).limit(10);
+      const { data: participants } = await supabase
+        .from('event_participants')
+        .select('user_id, score')
+        .eq('event_id', activeEvent.id)
+        .order('score', { ascending: false })
+        .limit(10);
+
       const leaderboard = [];
       if (participants && participants.length > 0) {
         const pIds = participants.map(p => p.user_id);
@@ -125,7 +147,7 @@ export async function handlePublicDataActions(action, targetId, reqBody) {
               success: true, 
               referrals: lv1 || [], 
               earnings: dbUser?.referral_earnings || 0,
-              sys_percent: config?.ref_percent || 20, // Actualizado al 20% como estándar visual
+              sys_percent: config?.ref_percent || 20,
               sys_bonus: config?.ref_bonus_gemas || 5
           } 
       };
