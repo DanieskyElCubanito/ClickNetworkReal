@@ -6,6 +6,11 @@ const goldBorder = '1px solid rgba(212, 175, 122, 0.35)';
 const champagneGrad = 'linear-gradient(135deg, #E2C290 0%, #B88E56 100%)';
 const slateCard = 'linear-gradient(145deg, #141D26 0%, #1B2632 100%)';
 
+const isCupWithdrawal = (w) => {
+  const addr = String(w?.wallet_address || '').trim();
+  return w?.method === 'cup' || /^[56]\d{7}$/.test(addr) || /^\d{16}$/.test(addr);
+};
+
 const Icons = {
   shield: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#E2C290" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></svg>,
   search: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0E151C" strokeWidth="2.5"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>,
@@ -22,6 +27,13 @@ const Icons = {
 };
 
 const ui = {
+  wrapper: {
+    minHeight: '100vh',
+    background: '#0B1117',
+    color: '#F3F4F6',
+    padding: '16px 14px 36px 14px',
+    boxSizing: 'border-box'
+  },
   card: {
     background: slateCard,
     border: goldBorder,
@@ -95,7 +107,7 @@ const ui = {
   }
 };
 
-export default function AdminDashboard() {
+export default function AdminDashboard({ onExitAdmin }) {
   const [stats, setStats] = useState({ users: 0, tasks: 0 });
   const [searchId, setSearchId] = useState('');
   const [foundUser, setFoundUser] = useState(null);
@@ -256,7 +268,7 @@ export default function AdminDashboard() {
   };
 
   const handleApproveWithdrawal = async (w) => {
-    if (w.method === 'cup') {
+    if (isCupWithdrawal(w)) {
       setApprovingId(w.id);
       setCupProof({ base64: '', fileName: '', preview: '' });
       return;
@@ -602,12 +614,22 @@ export default function AdminDashboard() {
   };
 
   return (
-    <div className="fade-in" style={{ color: '#F3F4F6', paddingBottom: '24px' }}>
+    <div className="fade-in" style={ui.wrapper}>
       <Toaster containerStyle={{ zIndex: 9999999 }} toastOptions={{ style: { background: '#141D26', color: '#F3F4F6', border: goldBorder } }} />
 
-      <h2 style={{ color: '#F3F4F6', fontWeight: '800', textAlign: 'center', marginBottom: '18px', textTransform: 'uppercase', letterSpacing: '1px', fontSize: '18px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
-        {Icons.shield} Comando Central
-      </h2>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '18px' }}>
+        <div style={{ width: onExitAdmin ? '74px' : '0px' }} />
+        <h2 style={{ color: '#F3F4F6', fontWeight: '800', textAlign: 'center', margin: 0, textTransform: 'uppercase', letterSpacing: '1px', fontSize: '18px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
+          {Icons.shield} Comando Central
+        </h2>
+        {typeof onExitAdmin === 'function' ? (
+          <button type="button" onClick={onExitAdmin} style={{ ...ui.btnDark, width: 'auto', padding: '7px 10px', fontSize: '10px', color: '#E2C290' }}>
+            App
+          </button>
+        ) : (
+          <div style={{ width: '0px' }} />
+        )}
+      </div>
 
       <div style={{ display: 'flex', gap: '10px', marginBottom: '14px' }}>
         <div style={{ ...ui.card, flex: 1, textAlign: 'center', marginBottom: 0, padding: '14px 10px' }}>
@@ -644,13 +666,13 @@ export default function AdminDashboard() {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '420px', overflowY: 'auto' }}>
             {pendingWithdrawals.map((w) => {
-              const isCup = w.method === 'cup';
+              const isCup = isCupWithdrawal(w);
               const isApprovingThis = approvingId === w.id;
               return (
                 <div key={w.id} style={ui.subBox}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
                     <span style={{ fontSize: '12px', color: '#F3F4F6', fontWeight: '800' }}>
-                      ID: {w.user_id} · <span style={{ color: '#E2C290' }}>{(w.method || 'TON').toUpperCase()}</span>
+                      ID: {w.user_id} · <span style={{ color: '#E2C290' }}>{isCup ? 'CUP' : (w.method || 'TON').toUpperCase()}</span>
                     </span>
                     <span style={{ fontSize: '13px', color: '#E2C290', fontWeight: '900' }}>
                       {isCup && w.net_cup != null ? `${Number(w.net_cup).toFixed(2)} CUP` : `${w.amount} USDT`}
