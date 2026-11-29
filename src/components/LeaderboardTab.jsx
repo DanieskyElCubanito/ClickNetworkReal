@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import toast, { Toaster } from 'react-hot-toast';
 import WebApp from '@twa-dev/sdk';
 
@@ -8,14 +8,29 @@ const slateCard = 'linear-gradient(145deg, #141D26 0%, #1B2632 100%)';
 
 const modernStyles = {
   container: { color: '#F3F4F6', paddingBottom: '24px' },
+  headerRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    margin: '6px 0 18px 0'
+  },
   title: {
     fontSize: '18px',
     fontWeight: '800',
-    textAlign: 'center',
     letterSpacing: '1px',
     textTransform: 'uppercase',
-    margin: '6px 0 18px 0',
+    margin: 0,
     color: '#F3F4F6'
+  },
+  refreshBtn: {
+    background: '#0E151C',
+    border: goldBorder,
+    borderRadius: '10px',
+    padding: '7px 10px',
+    color: '#E2C290',
+    fontSize: '11px',
+    fontWeight: '800',
+    cursor: 'pointer'
   },
   eventCard: {
     background: slateCard,
@@ -94,50 +109,56 @@ export default function LeaderboardTab({ userData, t }) {
     'X-Telegram-Init-Data': WebApp.initData || ''
   };
 
-  useEffect(() => {
-    let isMounted = true;
-    const fetchAllData = async () => {
-      try {
-        const resEvent = await fetch('/api', {
+  const fetchAllData = useCallback(async (showSpinner = true) => {
+    if (showSpinner) setLoading(true);
+    try {
+      const [resEvent, resGlobal] = await Promise.all([
+        fetch('/api', {
           method: 'POST',
           headers: apiHeaders,
           body: JSON.stringify({ action: 'get-active-event' })
-        });
-        const dataEvent = await resEvent.json();
-
-        if (isMounted) {
-          if (dataEvent.success && dataEvent.activeEvent) {
-            setActiveEvent(dataEvent.activeEvent);
-            setEventLeaderboard(dataEvent.leaderboard || []);
-            setTab('event');
-          } else {
-            setTab('past');
-          }
-        }
-
-        const resGlobal = await fetch('/api', {
+        }),
+        fetch('/api', {
           method: 'POST',
           headers: apiHeaders,
           body: JSON.stringify({ action: 'get-leaderboard' })
-        });
-        const dataGlobal = await resGlobal.json();
+        })
+      ]);
 
-        if (isMounted && dataGlobal.success) {
-          setTopTasks(dataGlobal.topTasks || []);
-          setTopReferrals(dataGlobal.topReferrals || []);
-          setPastEvents(dataGlobal.pastEvents || []);
-        }
-      } catch (e) {
-        console.error('Error al cargar ranking', e);
-      } finally {
-        if (isMounted) setLoading(false);
+      const [dataEvent, dataGlobal] = await Promise.all([resEvent.json(), resGlobal.json()]);
+
+      if (dataEvent?.success && dataEvent.activeEvent) {
+        setActiveEvent(dataEvent.activeEvent);
+        setEventLeaderboard(dataEvent.leaderboard || []);
+        setTab((prev) => (prev === 'past' ? 'event' : prev));
+      } else {
+        setActiveEvent(null);
+        setEventLeaderboard([]);
+        setTab('past');
+      }
+
+      if (dataGlobal?.success) {
+        setTopTasks(dataGlobal.topTasks || []);
+        setTopReferrals(dataGlobal.topReferrals || []);
+        setPastEvents(dataGlobal.pastEvents || []);
+      }
+    } catch (e) {
+      console.error('Error al cargar ranking', e);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchAllData(true);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchAllData(false);
       }
     };
-    fetchAllData();
-    return () => {
-      isMounted = false;
-    };
-  }, []);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [fetchAllData]);
 
   useEffect(() => {
     if (!activeEvent || !activeEvent.end_date) return;
@@ -192,7 +213,13 @@ export default function LeaderboardTab({ userData, t }) {
         }}
       />
 
-      <h2 style={modernStyles.title}>{t('lb_title') || 'Clasificación'}</h2>
+      <div style={modernStyles.headerRow}>
+        <div style={{ width: '64px' }} />
+        <h2 style={modernStyles.title}>{t('lb_title') || 'Clasificación'}</h2>
+        <button type="button" onClick={() => fetchAllData(true)} style={modernStyles.refreshBtn}>
+          ↻
+        </button>
+      </div>
 
       {activeEvent && (
         <div style={modernStyles.eventCard} className="fade-in">
@@ -270,13 +297,13 @@ export default function LeaderboardTab({ userData, t }) {
           </button>
         )}
         <button type="button" onClick={() => setTab('past')} style={modernStyles.tabBtn(tab === 'past')}>
-          SALÓN FAMA
+          {t('lb_tab_hall_of_fame') || 'SALÓN FAMA'}
         </button>
         <button type="button" onClick={() => setTab('referrals')} style={modernStyles.tabBtn(tab === 'referrals')}>
           {t('lb_tab_ref') || 'GLOBAL RED'}
         </button>
         <button type="button" onClick={() => setTab('tasks')} style={modernStyles.tabBtn(tab === 'tasks')}>
-          CAZADORES
+          {t('lb_tab_hunters') || 'CAZADORES'}
         </button>
       </div>
 
