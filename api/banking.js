@@ -2,12 +2,14 @@ import { supabase } from '../utils/supabase.js';
 import { BOT_TOKEN, notifyAdmin } from '../utils/telegram.js';
 
 const FALLBACK_SWEEP_ADDRESS = 'UQBW9toUVg75NhhayTPW2RzMhHJxF1_BOKULqSYDZIvZBoIk';
+const DEFAULT_CUP_RATE = 1000;
 
 // 50 $TGM = 0.05 USD (1 USD = 1,000 $TGM)
 const MIN_REFERRAL_TGM = 50;
 const MIN_REFERRAL_USD = MIN_REFERRAL_TGM / 1000;
 
 const round4 = (n) => Number(Number(n).toFixed(4));
+const round2 = (n) => Number(Number(n).toFixed(2));
 
 const escapeHtml = (str) => String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -15,24 +17,81 @@ const escapeHtml = (str) => String(str ?? '')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
+const normalizeDigits = (val) => String(val || '').replace(/\D/g, '');
+
+export async function sendTelegramPhotoBase64(chatId, base64Data, fileName = 'comprobante_pagosmovil.jpg', caption = '') {
+    if (!chatId || !base64Data || !BOT_TOKEN) return false;
+    const buffer = Buffer.from(base64Data, 'base64');
+    const formData = new FormData();
+    formData.append('chat_id', String(chatId));
+    formData.append('photo', new Blob([buffer], { type: 'image/jpeg' }), fileName);
+    if (caption) {
+        formData.append('caption', caption);
+        formData.append('parse_mode', 'HTML');
+    }
+
+    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendPhoto`, {
+        method: 'POST',
+        body: formData
+    });
+    return res.ok;
+}
+
 export async function handleBankingActions(action, targetId, reqBody) {
     const id = String(targetId || '').trim();
     if (!id) return { status: 401, body: { success: false, error: 'Identidad no verificada.' } };
 
     if (action === 'request-withdrawal') {
-        const cleanAddress = String(reqBody?.address || '').trim();
+        const method = reqBody?.method === 'cup' ? 'cup' : 'ton';
+        const cupMethod = reqBody?.cupMethod === 'card' ? 'card' : 'mitransfer';
+        const rawAddress = String(reqBody?.address || '').trim();
         const withdrawAmount = Number(reqBody?.amount); // En USDT
 
-        // 1. Validación estricta de formato de dirección y monto
-        if (!cleanAddress || cleanAddress.length < 20 || cleanAddress.length > 128 || /\s/.test(cleanAddress)) {
-            return { status: 400, body: { success: false, error: 'Dirección de billetera inválida.' } };
-        }
+        let cleanAddress = rawAddress;
+        let cupBreakdown = null;
 
-        const { data: config } = await supabase.from('system_settings').select('min_withdrawal').eq('id', 1).maybeSingle();
+        const { data: config } = await supabase
+            .from('system_settings')
+            .select('min_withdrawal, cup_rate')
+            .eq('id', 1)
+            .maybeSingle();
+
         const dynamicMin = Number(config?.min_withdrawal || 0.50);
+        const cupRate = Number(config?.cup_rate) > 0 ? Number(config.cup_rate) : DEFAULT_CUP_RATE;
 
         if (!Number.isFinite(withdrawAmount) || withdrawAmount <= 0 || withdrawAmount < dynamicMin) {
             return { status: 400, body: { success: false, error: `Mínimo de retiro: ${(dynamicMin * 1000).toFixed(0)} $TGM.` } };
+        }
+
+        // 1. Validación estricta según método (TON vs CUP)
+        if (method === 'ton') {
+            if (!cleanAddress || cleanAddress.length < 20 || cleanAddress.length > 128 || /\s/.test(cleanAddress)) {
+                return { status: 400, body: { success: false, error: 'Dirección de billetera TON inválida.' } };
+            }
+        } else {
+            cleanAddress = normalizeDigits(rawAddress);
+            if (cupMethod === 'mitransfer') {
+                if (!/^[56]\d{7}$/.test(cleanAddress)) {
+                    return { status: 400, body: { success: false, error: 'Monedero MiTransfer inválido: debe tener 8 dígitos y empezar con 5 o 6.' } };
+                }
+            } else if (!/^\d{16}$/.test(cleanAddress)) {
+                return { status: 400, body: { success: false, error: 'Tarjeta inválida: debe tener 16 dígitos.' } };
+            }
+
+            const grossCup = withdrawAmount * cupRate;
+            const feeCup = cupMethod === 'card' ? grossCup * 0.005 : 1;
+            const netCup = grossCup - feeCup;
+
+            if (netCup <= 0) {
+                return { status: 400, body: { success: false, error: 'El monto en CUP es insuficiente para cubrir la comisión.' } };
+            }
+
+            cupBreakdown = {
+                cup_rate: cupRate,
+                gross_cup: round2(grossCup),
+                fee_cup: round2(feeCup),
+                net_cup: round2(netCup)
+            };
         }
 
         // 2. Requisitos diarios (5 referidos activos con >= 50 $TGM O 5 anuncios vistos hoy)
@@ -52,30 +111,32 @@ export async function handleBankingActions(action, targetId, reqBody) {
             return { status: 400, body: { success: false, error: `Requisito: 5 referidos activos (${MIN_REFERRAL_TGM} $TGM) O ejecutar 5 Misiones de Red.` } };
         }
 
-        // 3. Verificación del usuario y bloqueo de cambio de billetera
+        // 3. Verificación del usuario y bloqueo de cambio de billetera TON
         const { data: wUser, error: wError } = await supabase.from('users').select('id, saved_wallet, is_banned').eq('id', id).maybeSingle();
         if (wError) return { status: 500, body: { success: false, error: `Fallo BD (Users): ${wError.message}` } };
         if (!wUser) return { status: 400, body: { success: false, error: 'Usuario no encontrado.' } };
         if (wUser.is_banned) return { status: 403, body: { success: false, error: 'Cuenta suspendida.' } };
 
-        if (wUser.saved_wallet && String(wUser.saved_wallet).trim() !== cleanAddress) {
-            return { status: 400, body: { success: false, error: 'Por seguridad, no puedes cambiar la billetera vinculada a esta cuenta.' } };
-        }
+        if (method === 'ton') {
+            if (wUser.saved_wallet && String(wUser.saved_wallet).trim() !== cleanAddress) {
+                return { status: 400, body: { success: false, error: 'Por seguridad, no puedes cambiar la billetera vinculada a esta cuenta.' } };
+            }
 
-        // 🔥 BLINDAJE 1: Comprobación SIEMPRE activa contra otras cuentas
-        const { data: existingWalletUsers, error: exError } = await supabase
-            .from('users')
-            .select('id')
-            .eq('saved_wallet', cleanAddress)
-            .neq('id', id)
-            .limit(1);
+            // 🔥 BLINDAJE 1: Comprobación SIEMPRE activa contra otras cuentas
+            const { data: existingWalletUsers, error: exError } = await supabase
+                .from('users')
+                .select('id')
+                .eq('saved_wallet', cleanAddress)
+                .neq('id', id)
+                .limit(1);
 
-        if (exError) return { status: 500, body: { success: false, error: `Fallo BD (Wallet): ${exError.message}` } };
+            if (exError) return { status: 500, body: { success: false, error: `Fallo BD (Wallet): ${exError.message}` } };
 
-        if (existingWalletUsers && existingWalletUsers.length > 0) {
-            await supabase.from('users').update({ is_banned: true }).eq('id', id);
-            notifyAdmin(`🚨 <b>BANEO POR WALLET DUPLICADA</b>\nUsuario <code>${id}</code> intentó retirar a la wallet <code>${escapeHtml(cleanAddress)}</code> que ya pertenece a <code>${existingWalletUsers[0].id}</code>.`);
-            return { status: 403, body: { success: false, error: 'Wallet usada en otra cuenta. Multi-cuentas detectado.' } };
+            if (existingWalletUsers && existingWalletUsers.length > 0) {
+                await supabase.from('users').update({ is_banned: true }).eq('id', id);
+                notifyAdmin(`🚨 <b>BANEO POR WALLET DUPLICADA</b>\nUsuario <code>${id}</code> intentó retirar a la wallet <code>${escapeHtml(cleanAddress)}</code> que ya pertenece a <code>${existingWalletUsers[0].id}</code>.`);
+                return { status: 403, body: { success: false, error: 'Wallet usada en otra cuenta. Multi-cuentas detectado.' } };
+            }
         }
 
         // 4. Transacción atómica en PostgreSQL
@@ -88,13 +149,29 @@ export async function handleBankingActions(action, targetId, reqBody) {
         if (rpcError) return { status: 500, body: { success: false, error: `Fallo BD (Retiro): ${rpcError.message}` } };
         if (!result?.ok) return { status: result?.status || 400, body: { success: false, error: result?.error || 'No se pudo registrar el retiro.' } };
 
+        // Si es retiro en CUP y el RPC devuelve withdrawal_id, guardamos los metadatos CUP si existen las columnas
+        if (method === 'cup' && result?.withdrawal_id && cupBreakdown) {
+            await supabase
+                .from('withdrawals')
+                .update({
+                    method: 'cup',
+                    cup_method: cupMethod,
+                    ...cupBreakdown
+                })
+                .eq('id', result.withdrawal_id);
+        }
+
         return {
             status: 200,
             body: {
                 success: true,
                 balance: result.balance,
-                saved_wallet: cleanAddress,
-                message: 'Retiro en revisión administrativa.'
+                saved_wallet: method === 'ton' ? cleanAddress : wUser.saved_wallet,
+                method,
+                cup: cupBreakdown,
+                message: method === 'cup'
+                    ? `Retiro en CUP registrado (${cupBreakdown.net_cup.toFixed(2)} CUP netos). En revisión administrativa.`
+                    : 'Retiro en revisión administrativa.'
             }
         };
     }
@@ -107,7 +184,7 @@ export async function handleBankingActions(action, targetId, reqBody) {
             supabase.from('users').select('id', { count: 'exact', head: true }).eq('referred_by', id).gte('total_earnings', MIN_REFERRAL_USD),
             supabase.from('history_logs').select('id', { count: 'exact', head: true }).eq('user_id', id).like('description', '%[AdView]%').gte('created_at', todayStr.toISOString()),
             supabase.from('users').select('saved_wallet').eq('id', id).maybeSingle(),
-            supabase.from('system_settings').select('min_withdrawal').eq('id', 1).maybeSingle()
+            supabase.from('system_settings').select('min_withdrawal, cup_rate').eq('id', 1).maybeSingle()
         ]);
 
         return {
@@ -117,7 +194,8 @@ export async function handleBankingActions(action, targetId, reqBody) {
                 referrals: refCount || 0,
                 ads: adsCount || 0,
                 saved_wallet: u?.saved_wallet || null,
-                min_withdrawal: config?.min_withdrawal || 0.50
+                min_withdrawal: config?.min_withdrawal || 0.50,
+                cup_rate: Number(config?.cup_rate) > 0 ? Number(config.cup_rate) : DEFAULT_CUP_RATE
             }
         };
     }
