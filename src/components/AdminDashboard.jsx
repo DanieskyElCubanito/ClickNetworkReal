@@ -560,13 +560,6 @@ export default function AdminDashboard() {
     }
   };
 
-  const [bcText, setBcText] = useState('');
-  const [bcPhoto, setBcPhoto] = useState('');
-  const [bcParse, setBcParse] = useState('');
-  const [bcButtons, setBcButtons] = useState([]);
-  const [bcSending, setBcSending] = useState(false);
-  const [bcProgress, setBcProgress] = useState('');
-
   const addBcButton = () => setBcButtons((prev) => (prev.length >= 3 ? prev : [...prev, { text: '', url: '', style: '' }]));
   const updateBcButton = (i, field, value) => setBcButtons((prev) => prev.map((b, idx) => (idx === i ? { ...b, [field]: value } : b)));
   const removeBcButton = (i) => setBcButtons((prev) => prev.filter((_, idx) => idx !== i));
