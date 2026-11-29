@@ -2,16 +2,16 @@ import { supabase } from '../utils/supabase.js';
 import { sendTonAutomated } from '../utils/blockchain.js';
 import { extractTelegramUsername, checkAdminStatusDetailed, ADMIN_IDS, BOT_TOKEN, notifyAdmin } from '../utils/telegram.js';
 
+const DEFAULT_CUP_RATE = 1000;
 const round4 = (n) => Number(Number(n).toFixed(4));
+const round2 = (n) => Number(Number(n).toFixed(2));
 
-// Escapa caracteres HTML para evitar inyecciones en logs o mensajes de Telegram
 const escapeHtml = (str) => String(str ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
-// Actualización de saldo con bloqueo optimista (reintenta hasta 3 veces si el saldo cambió en paralelo)
 async function atomicAddBalance(userId, deltaBalance, deltaTotalEarnings = 0) {
     for (let attempt = 0; attempt < 3; attempt++) {
         const { data: u, error: rErr } = await supabase
@@ -46,7 +46,6 @@ async function atomicAddBalance(userId, deltaBalance, deltaTotalEarnings = 0) {
     return { ok: false, error: 'El saldo del usuario estaba cambiando simultáneamente. Intenta de nuevo.' };
 }
 
-// Envía un mensaje (con foto o sin foto) a un usuario. Reintenta una vez si Telegram pide esperar (429).
 async function sendBroadcastOne(chatId, { text, photo, parseMode, reply_markup }) {
     const method = photo ? 'sendPhoto' : 'sendMessage';
     const body = photo
@@ -69,6 +68,24 @@ async function sendBroadcastOne(chatId, { text, photo, parseMode, reply_markup }
     return false;
 }
 
+async function sendPhotoBase64(chatId, base64Data, fileName = 'comprobante_pagosmovil.jpg', caption = '') {
+    if (!chatId || !base64Data || !BOT_TOKEN) return false;
+    const buffer = Buffer.from(base64Data, 'base64');
+    const formData = new FormData();
+    formData.append('chat_id', String(chatId));
+    formData.append('photo', new Blob([buffer], { type: 'image/jpeg' }), fileName);
+    if (caption) {
+        formData.append('caption', caption);
+        formData.append('parse_mode', 'HTML');
+    }
+
+    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendPhoto`, {
+        method: 'POST',
+        body: formData
+    });
+    return res.ok;
+}
+
 export async function handleAdminActions(action, targetId, reqBody, verifiedUserId) {
     if (action === 'verify-admin') {
         const chatId = extractTelegramUsername(String(reqBody?.url || ''));
@@ -80,89 +97,17 @@ export async function handleAdminActions(action, targetId, reqBody, verifiedUser
 
     if (!action.startsWith('admin-')) return null;
 
-    // 🔥 BLINDAJE: Solo cuenta el ID criptográficamente verificado por HMAC en index.js.
     const callerId = String(verifiedUserId || targetId || '');
     if (!callerId || !ADMIN_IDS.includes(callerId)) {
         return { status: 403, body: { success: false, error: 'Comando denegado.' } };
     }
 
-        if (action === 'admin-broadcast') return (await import('./broadcast.js')).handleBroadcast(reqBody);
+    if (action === 'admin-broadcast') return (await import('./broadcast.js')).handleBroadcast(reqBody);
+
     if (action === 'admin-get-all-tasks') {
         const { data: allTasks, error } = await supabase.from('tasks').select('*').order('created_at', { ascending: false });
         if (error) return { status: 500, body: { success: false, error: error.message } };
         return { status: 200, body: { success: true, tasks: allTasks || [] } };
-    }
-
-    // Envío masivo por lotes. El panel llama de nuevo con next_offset hasta que done sea true.
-    // Un lote para antes de 40 s para no pasar el límite del servidor.
-    if (action === 'admin-broadcast') {
-        const text = String(reqBody?.text || '').trim();
-        const photo = String(reqBody?.photo || '').trim();
-        const pm = reqBody?.parseMode ?? reqBody?.parse_mode;
-        const parseMode = pm === 'HTML' ? 'HTML' : undefined;
-        const offset = Math.max(0, Number(reqBody?.offset ?? reqBody?.next_offset) || 0);
-        const limit = Math.min(25, Math.max(1, Number(reqBody?.limit) || 25));
-        const started = Date.now();
-
-        if (!text && !photo) return { status: 400, body: { success: false, error: 'El mensaje no puede estar vacío.' } };
-        if (!photo && text.length > 4096) return { status: 400, body: { success: false, error: 'El texto pasa de 4096 caracteres.' } };
-        if (photo && text.length > 1024) return { status: 400, body: { success: false, error: 'Con foto, el texto no puede pasar de 1024 caracteres.' } };
-        if (photo && !/^https:\/\//.test(photo)) return { status: 400, body: { success: false, error: 'La foto debe ser un enlace https.' } };
-        if (!BOT_TOKEN) return { status: 500, body: { success: false, error: 'Falta BOT_TOKEN en el servidor.' } };
-
-        // Botones: lista de filas, o una lista plana. Solo enlaces https. Color: style o color (primary, success, danger).
-        const colors = ['primary', 'success', 'danger'];
-        const rawRows = Array.isArray(reqBody?.buttons) ? reqBody.buttons.slice(0, 8) : [];
-        const inline_keyboard = [];
-        for (const row of rawRows) {
-            const items = Array.isArray(row) ? row : [row];
-            const line = [];
-            for (const b of items.slice(0, 4)) {
-                const bt = String(b?.text || '').trim().slice(0, 64);
-                const bu = String(b?.url || '').trim();
-                if (!bt || !/^https:\/\//i.test(bu)) {
-                    return { status: 400, body: { success: false, error: `Botón inválido: «${bt}». El enlace debe empezar por https://` } };
-                }
-                const btn = { text: bt, url: bu };
-                const color = b?.style ?? b?.color;
-                if (colors.includes(color)) btn.style = color;
-                line.push(btn);
-            }
-            if (line.length) inline_keyboard.push(line);
-        }
-        const reply_markup = inline_keyboard.length ? { inline_keyboard } : undefined;
-
-        const { data: users, error: uErr } = await supabase
-            .from('users')
-            .select('id, is_banned')
-            .order('id', { ascending: true })
-            .range(offset, offset + limit - 1);
-        if (uErr) return { status: 500, body: { success: false, error: `Fallo BD: ${uErr.message}` } };
-
-        const list = users || [];
-        let sent = 0, failed = 0, skipped = 0, processed = 0;
-        for (const u of list) {
-            // Si el lote se acerca al límite de tiempo, para; el siguiente llamado sigue desde next_offset.
-            if (Date.now() - started > 40000) break;
-            processed++;
-            if (u.is_banned === true) { skipped++; continue; }
-            const ok = await sendBroadcastOne(String(u.id), { text, photo: photo || null, parseMode, reply_markup });
-            if (ok) sent++; else failed++;
-            await new Promise(r => setTimeout(r, 40));
-        }
-
-        return {
-            status: 200,
-            body: {
-                success: true,
-                sent,
-                failed,
-                skipped,
-                next_offset: offset + processed,
-                nextOffset: offset + processed,
-                done: processed === list.length && list.length < limit
-            }
-        };
     }
 
     if (action === 'admin-stats') {
@@ -215,7 +160,6 @@ export async function handleAdminActions(action, targetId, reqBody, verifiedUser
 
     if (action === 'admin-send-sorteo') {
         const target = String(reqBody?.targetId || '').trim();
-        // 🔥 ECONOMÍA INSTITUCIONAL: Ahora se inyectan TGM, no "Gemas"
         const tgmAmount = Number(reqBody?.amount);
         if (!target || !Number.isFinite(tgmAmount) || tgmAmount <= 0) {
             return { status: 400, body: { success: false, error: 'Cantidad de Tokens inválida.' } };
@@ -302,13 +246,18 @@ export async function handleAdminActions(action, targetId, reqBody, verifiedUser
     }
 
     if (action === 'admin-approve-withdrawal') {
-        const { withdrawalId } = reqBody;
+        const { withdrawalId, proofImageBase64, proofFileName } = reqBody;
         const { data: withdrawal, error: readError } = await supabase.from('withdrawals').select('*').eq('id', withdrawalId).maybeSingle();
         if (readError) return { status: 500, body: { success: false, error: `Fallo BD: ${readError.message}` } };
         if (!withdrawal) return { status: 404, body: { success: false, error: 'Retiro no encontrado.' } };
         if (withdrawal.status === 'completed') return { status: 400, body: { success: false, error: 'Ya pagado.' } };
         if (withdrawal.status !== 'pending') {
-            return { status: 400, body: { success: false, error: `El retiro está en estado "${withdrawal.status}". Verifica en Tonscan antes de tocarlo.` } };
+            return { status: 400, body: { success: false, error: `El retiro está en estado "${withdrawal.status}". Verifica antes de tocarlo.` } };
+        }
+
+        const isCup = withdrawal.method === 'cup';
+        if (isCup && !proofImageBase64) {
+            return { status: 400, body: { success: false, error: 'Debes adjuntar la captura del SMS de Pagos Móvil para aprobar un retiro en CUP.' } };
         }
 
         const { data: claimed, error: claimError } = await supabase
@@ -321,57 +270,105 @@ export async function handleAdminActions(action, targetId, reqBody, verifiedUser
         if (claimError) return { status: 500, body: { success: false, error: `Fallo BD: ${claimError.message}` } };
         if (!claimed || claimed.length === 0) return { status: 409, body: { success: false, error: 'Este retiro ya está siendo procesado.' } };
 
-        let realTxid;
-        try {
-            realTxid = await sendTonAutomated(withdrawal.wallet_address, withdrawal.amount);
-        } catch (error) {
-            await supabase.from('withdrawals').update({ status: 'manual_review' }).eq('id', withdrawalId).eq('status', 'processing');
-            const errMsg = error?.message || String(error);
-            console.error('Fallo/Timeout en blockchain (retiro):', errMsg);
-            notifyAdmin(`⚠️ <b>ALERTA DE RETIRO EN REVISIÓN MANUAL</b>\nID Retiro: <code>${withdrawalId}</code>\nUsuario: <code>${withdrawal.user_id}</code>\nMonto: $${withdrawal.amount}\nError: <code>${escapeHtml(errMsg)}</code>\n\n<i>Revisa la wallet en Tonscan antes de volver a ponerlo en pending.</i>`);
-            return { status: 502, body: { success: false, error: `Incertidumbre en blockchain (${errMsg}). Marcado como 'manual_review' para evitar doble pago. Revisa Tonscan.` } };
+        let realTxid = null;
+        if (!isCup) {
+            try {
+                realTxid = await sendTonAutomated(withdrawal.wallet_address, withdrawal.amount);
+            } catch (error) {
+                await supabase.from('withdrawals').update({ status: 'manual_review' }).eq('id', withdrawalId).eq('status', 'processing');
+                const errMsg = error?.message || String(error);
+                console.error('Fallo/Timeout en blockchain (retiro):', errMsg);
+                notifyAdmin(`⚠️ <b>ALERTA DE RETIRO EN REVISIÓN MANUAL</b>\nID Retiro: <code>${withdrawalId}</code>\nUsuario: <code>${withdrawal.user_id}</code>\nMonto: $${withdrawal.amount}\nError: <code>${escapeHtml(errMsg)}</code>\n\n<i>Revisa la wallet en Tonscan antes de volver a ponerlo en pending.</i>`);
+                return { status: 502, body: { success: false, error: `Incertidumbre en blockchain (${errMsg}). Marcado como 'manual_review' para evitar doble pago. Revisa Tonscan.` } };
+            }
         }
 
-        const safeTxid = encodeURIComponent(String(realTxid || '').trim());
         const { error: doneError } = await supabase.from('withdrawals').update({ status: 'completed' }).eq('id', withdrawalId);
         if (doneError) {
-            return { status: 500, body: { success: false, error: `Pagado (TX ${realTxid}), pero falló al marcar completado: ${doneError.message}` } };
+            return { status: 500, body: { success: false, error: `Pagado, pero falló al marcar completado: ${doneError.message}` } };
         }
+
+        const withdrawAmount = Number(withdrawal.amount);
+        const canjeTGM = (withdrawAmount * 1000).toFixed(2);
+
+        const { data: config } = await supabase
+            .from('system_settings')
+            .select('payment_channel_id, cup_rate')
+            .eq('id', 1)
+            .maybeSingle();
+
+        const cupRate = Number(withdrawal.cup_rate || config?.cup_rate || DEFAULT_CUP_RATE);
+        const grossCup = Number(withdrawal.gross_cup ?? round2(withdrawAmount * cupRate));
+        const feeCup = Number(withdrawal.fee_cup ?? (withdrawal.cup_method === 'card' ? round2(grossCup * 0.005) : 1));
+        const netCup = Number(withdrawal.net_cup ?? round2(grossCup - feeCup));
+        const cupLabel = withdrawal.cup_method === 'card' ? 'Tarjeta (0.5%)' : 'Monedero MiTransfer (1 CUP)';
 
         const { data: lastLog } = await supabase
             .from('history_logs')
             .select('id')
             .eq('user_id', withdrawal.user_id)
             .eq('title', '📤 Retiro En Revisión')
-            .eq('amount', -Number(withdrawal.amount))
+            .eq('amount', -withdrawAmount)
             .order('created_at', { ascending: false })
             .limit(1)
             .maybeSingle();
 
         if (lastLog) {
+            const safeTxid = encodeURIComponent(String(realTxid || '').trim());
             await supabase
                 .from('history_logs')
                 .update({
                     title: '✅ Retiro Completado',
-                    description: `Liquidado | <a href="https://tonscan.org/tx/${safeTxid}" target="_blank">Ver TX</a>`
+                    description: isCup
+                        ? `Liquidado en CUP (${cupLabel}) | Neto: ${netCup.toFixed(2)} CUP`
+                        : `Liquidado | <a href="https://tonscan.org/tx/${safeTxid}" target="_blank">Ver TX</a>`
                 })
                 .eq('id', lastLog.id);
         }
 
         try {
-            const { data: config } = await supabase.from('system_settings').select('payment_channel_id').eq('id', 1).maybeSingle();
             const payChannel = config?.payment_channel_id?.trim();
+            const { data: wUser } = await supabase.from('users').select('username').eq('id', withdrawal.user_id).maybeSingle();
+            const usernameDisplay = wUser?.username && wUser.username !== 'Usuario'
+                ? `@${escapeHtml(wUser.username)}`
+                : `ID: ${escapeHtml(withdrawal.user_id)}`;
 
-            if (payChannel && BOT_TOKEN) {
-                const { data: wUser } = await supabase.from('users').select('username').eq('id', withdrawal.user_id).maybeSingle();
-                const usernameDisplay = wUser?.username && wUser.username !== 'Usuario'
-                    ? `@${escapeHtml(wUser.username)}`
-                    : `ID: ${escapeHtml(withdrawal.user_id)}`;
+            if (isCup) {
+                const userCaption =
+                    `✅ <b>RETIRO EN CUP APROBADO</b>\n\n` +
+                    `💳 <b>Método:</b> ${escapeHtml(cupLabel)}\n` +
+                    `📌 <b>Destino:</b> <code>${escapeHtml(withdrawal.wallet_address)}</code>\n` +
+                    `💰 <b>Canje:</b> ${canjeTGM} $TGM\n` +
+                    `💵 <b>Monto Neto Enviado:</b> ${netCup.toFixed(2)} CUP\n` +
+                    `🧾 <b>Comisión:</b> ${feeCup.toFixed(2)} CUP\n\n` +
+                    `Adjunto comprobante del SMS de Pagos Móvil.`;
 
-                const withdrawAmount = Number(withdrawal.amount);
-                // 🔥 ECONOMÍA INSTITUCIONAL: Convertimos a $TGM en lugar de Gemas
-                const canjeTGM = (withdrawAmount * 1000).toFixed(2);
+                const channelCaption =
+                    `🌐 <b>LIQUIDACIÓN CUP VERIFICADA</b>\n\n` +
+                    `👤 <b>Beneficiario:</b> ${usernameDisplay}\n` +
+                    `💳 <b>Método:</b> ${escapeHtml(cupLabel)}\n` +
+                    `📌 <b>Destino:</b> <code>${escapeHtml(withdrawal.wallet_address)}</code>\n` +
+                    `🔄 <b>Canje Efectuado:</b> ${canjeTGM} $TGM\n` +
+                    `💵 <b>Neto Pagado:</b> ${netCup.toFixed(2)} CUP (Comisión: ${feeCup.toFixed(2)} CUP)\n` +
+                    `⚡ <b>Estado:</b> Procesado`;
 
+                await sendPhotoBase64(
+                    withdrawal.user_id,
+                    proofImageBase64,
+                    proofFileName || 'comprobante_pagosmovil.jpg',
+                    userCaption
+                );
+
+                if (payChannel) {
+                    await sendPhotoBase64(
+                        payChannel,
+                        proofImageBase64,
+                        proofFileName || 'comprobante_pagosmovil.jpg',
+                        channelCaption
+                    );
+                }
+            } else if (payChannel && BOT_TOKEN) {
+                const safeTxid = encodeURIComponent(String(realTxid || '').trim());
                 let amountDisplay = `$${withdrawAmount.toFixed(4)} USDT`;
                 try {
                     const resPrice = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd');
@@ -476,15 +473,17 @@ export async function handleAdminActions(action, targetId, reqBody, verifiedUser
             status: 200,
             body: {
                 success: true,
-                config: data || {
+                config: {
                     master_wallet_gram: '',
                     master_wallet_usdt_bep20: '',
-                    min_withdrawal: 0.50, // 🔥 ECONOMÍA INSTITUCIONAL: Defecto $0.50 (500 TGM)
-                    ref_percent: 20,      // 🔥 ECONOMÍA INSTITUCIONAL: Defecto 20%
-                    ref_bonus_gemas: 5,   // $TGM
+                    min_withdrawal: 0.50,
+                    cup_rate: DEFAULT_CUP_RATE,
+                    ref_percent: 20,
+                    ref_bonus_gemas: 5,
                     mandatory_channel_1: '',
                     mandatory_channel_2: '',
-                    payment_channel_id: ''
+                    payment_channel_id: '',
+                    ...(data || {})
                 }
             }
         };
@@ -495,10 +494,12 @@ export async function handleAdminActions(action, targetId, reqBody, verifiedUser
         if (!cfg || typeof cfg !== 'object') return { status: 400, body: { success: false, error: 'Configuración inválida.' } };
 
         const minW = Number(cfg.min_withdrawal);
+        const cupR = Number(cfg.cup_rate ?? DEFAULT_CUP_RATE);
         const refP = Number(cfg.ref_percent);
         const refB = Number(cfg.ref_bonus_gemas);
 
         if (!Number.isFinite(minW) || minW <= 0) return { status: 400, body: { success: false, error: 'Mínimo de retiro inválido.' } };
+        if (!Number.isFinite(cupR) || cupR <= 0) return { status: 400, body: { success: false, error: 'Tasa CUP inválida.' } };
         if (!Number.isFinite(refP) || refP < 0 || refP > 100) return { status: 400, body: { success: false, error: '% de referido debe estar entre 0 y 100.' } };
         if (!Number.isFinite(refB) || refB < 0) return { status: 400, body: { success: false, error: 'Bono de referido inválido.' } };
 
@@ -507,6 +508,7 @@ export async function handleAdminActions(action, targetId, reqBody, verifiedUser
             master_wallet_gram: String(cfg.master_wallet_gram || '').trim(),
             master_wallet_usdt_bep20: String(cfg.master_wallet_usdt_bep20 || '').trim(),
             min_withdrawal: minW,
+            cup_rate: cupR,
             ref_percent: refP,
             ref_bonus_gemas: refB,
             mandatory_channel_1: String(cfg.mandatory_channel_1 || '').trim(),
