@@ -5,6 +5,7 @@ import WebApp from '@twa-dev/sdk';
 const goldBorder = '1px solid rgba(212, 175, 122, 0.35)';
 const champagneGrad = 'linear-gradient(135deg, #E2C290 0%, #B88E56 100%)';
 const slateSurface = 'linear-gradient(145deg, #141D26 0%, #1B2632 100%)';
+const DEFAULT_CUP_RATE = 1000; // 1 USD = 1,000 $TGM = 1,000 CUP
 
 const formatVaultDisplay = (val) => {
   const n = Number(val || 0);
@@ -19,6 +20,8 @@ const formatTgmDisplay = (val) => {
   if (!Number.isFinite(n)) return '0';
   return Number.isInteger(n) ? n.toLocaleString('en-US') : n.toLocaleString('en-US', { maximumFractionDigits: 2 });
 };
+
+const normalizeDigits = (val) => String(val || '').replace(/\D/g, '');
 
 const styles = {
   container: { color: '#F3F4F6', paddingBottom: '24px' },
@@ -105,16 +108,32 @@ const styles = {
     color: active ? '#0E151C' : '#94A3B8',
     textTransform: 'uppercase',
     letterSpacing: '0.4px'
+  }),
+  choiceBtn: (active) => ({
+    flex: 1,
+    padding: '10px 8px',
+    borderRadius: '11px',
+    border: goldBorder,
+    background: active ? champagneGrad : '#0E151C',
+    color: active ? '#0E151C' : '#94A3B8',
+    fontWeight: '800',
+    fontSize: '11px',
+    cursor: 'pointer',
+    textTransform: 'uppercase'
   })
 };
 
 export default function WalletTab({ userData, setUserData, t }) {
   const [activeTab, setActiveTab] = useState('withdraw');
+  const [withdrawMethod, setWithdrawMethod] = useState('ton'); // 'ton' | 'cup'
+  const [cupChannel, setCupChannel] = useState('mitransfer'); // 'mitransfer' | 'card'
   const [withdrawAddress, setWithdrawAddress] = useState(userData?.saved_wallet || '');
+  const [cupDestination, setCupDestination] = useState('');
   const [withdrawAmount, setWithdrawAmount] = useState('');
   const [isWithdrawing, setIsWithdrawing] = useState(false);
 
   const [minWithdrawalTGM, setMinWithdrawalTGM] = useState(null);
+  const [cupRate, setCupRate] = useState(DEFAULT_CUP_RATE);
   const [reqs, setReqs] = useState({ referrals: 0, ads: 0 });
   const [playingAd, setPlayingAd] = useState(false);
 
@@ -175,6 +194,9 @@ export default function WalletTab({ userData, setUserData, t }) {
           if (data.min_withdrawal != null) {
             setMinWithdrawalTGM(Math.round(Number(data.min_withdrawal) * 1000));
           }
+          if (Number(data.cup_rate) > 0) {
+            setCupRate(Number(data.cup_rate));
+          }
         }
       } catch (e) {
         console.error('Error cargando requisitos', e);
@@ -212,6 +234,11 @@ export default function WalletTab({ userData, setUserData, t }) {
   const numericRecharge = Number(rechargeAmount) || 0;
   const gramRechargePrice = (numericRecharge / liveGramUsd).toFixed(2);
 
+  const numericWithdrawTgm = Number(withdrawAmount) || 0;
+  const grossCup = (numericWithdrawTgm / 1000) * cupRate;
+  const cupFee = cupChannel === 'card' ? grossCup * 0.005 : 1;
+  const netCup = Math.max(0, grossCup - cupFee);
+
   const handleWatchProgressAd = () => {
     if (!window.showGiga) return toast.error(tr('bank_err_unstable', 'Conexión de red inestable.'));
     setPlayingAd(true);
@@ -248,8 +275,22 @@ export default function WalletTab({ userData, setUserData, t }) {
   };
 
   const handleWithdraw = async () => {
-    if (!withdrawAddress.trim()) return toast.error(tr('bank_err_wallet_empty', 'Ingresa tu billetera TON.'));
-    if (withdrawAddress.length < 20) return toast.error(tr('bank_err_wallet_invalid', 'Billetera TON inválida.'));
+    let cleanDestination = '';
+
+    if (withdrawMethod === 'ton') {
+      cleanDestination = withdrawAddress.trim();
+      if (!cleanDestination) return toast.error(tr('bank_err_wallet_empty', 'Ingresa tu billetera TON.'));
+      if (cleanDestination.length < 20) return toast.error(tr('bank_err_wallet_invalid', 'Billetera TON inválida.'));
+    } else {
+      cleanDestination = normalizeDigits(cupDestination);
+      if (cupChannel === 'mitransfer') {
+        if (!/^[56]\d{7}$/.test(cleanDestination)) {
+          return toast.error('El monedero MiTransfer debe tener 8 dígitos y empezar con 5 o 6.');
+        }
+      } else if (!/^\d{16}$/.test(cleanDestination)) {
+        return toast.error('La tarjeta debe tener 16 dígitos.');
+      }
+    }
 
     const tgmAmount = Number(withdrawAmount);
     if (minWithdrawalTGM == null) {
@@ -260,6 +301,10 @@ export default function WalletTab({ userData, setUserData, t }) {
     }
     if (tgmAmount > tgmBalance) {
       return toast.error(tr('bank_err_insufficient', 'Capital insuficiente.'));
+    }
+
+    if (withdrawMethod === 'cup' && grossCup <= cupFee) {
+      return toast.error('El monto en CUP es menor o igual a la comisión del método.');
     }
 
     if (reqs.referrals < 5 && reqs.ads < 5) {
@@ -274,16 +319,27 @@ export default function WalletTab({ userData, setUserData, t }) {
       const res = await fetch('/api', {
         method: 'POST',
         headers: apiHeaders,
-        body: JSON.stringify({ action: 'request-withdrawal', address: withdrawAddress, amount: usdtAmount })
+        body: JSON.stringify({
+          action: 'request-withdrawal',
+          method: withdrawMethod,
+          cupMethod: withdrawMethod === 'cup' ? cupChannel : null,
+          address: cleanDestination,
+          amount: usdtAmount
+        })
       });
       const data = await res.json();
 
       if (data.success) {
         toast.success(data.message || tr('bank_msg_success', 'Retiro en proceso de liquidación.'), { id: tid, duration: 4000 });
         if (data.balance !== undefined) {
-          setUserData((prev) => ({ ...prev, balance: data.balance, saved_wallet: withdrawAddress }));
+          setUserData((prev) => ({
+            ...prev,
+            balance: data.balance,
+            saved_wallet: withdrawMethod === 'ton' ? cleanDestination : prev.saved_wallet
+          }));
         }
         setWithdrawAmount('');
+        if (withdrawMethod === 'cup') setCupDestination('');
       } else {
         toast.error(data.error || tr('bank_msg_error', 'Fallo en transacción.'), { id: tid, duration: 4000 });
       }
@@ -371,7 +427,7 @@ export default function WalletTab({ userData, setUserData, t }) {
     setTempWallet('');
   };
 
-  const walletIsLocked = !!userData?.saved_wallet;
+  const walletIsLocked = withdrawMethod === 'ton' && !!userData?.saved_wallet;
   const reqMet = reqs.referrals >= 5 || reqs.ads >= 5;
 
   return (
@@ -389,7 +445,6 @@ export default function WalletTab({ userData, setUserData, t }) {
 
       <h2 style={styles.title}>{tr('bank_title', 'Tesorería Digital')}</h2>
 
-      {/* Balances duales simétricos arriba */}
       <div style={{ display: 'flex', gap: '10px', marginBottom: '12px' }}>
         <div style={styles.dualCard}>
           <div style={{ fontSize: '10px', fontWeight: '700', color: '#94A3B8', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
@@ -416,7 +471,6 @@ export default function WalletTab({ userData, setUserData, t }) {
         </div>
       </div>
 
-      {/* Barra compacta de Auditoría Pública */}
       <div
         style={{
           ...styles.card,
@@ -456,7 +510,6 @@ export default function WalletTab({ userData, setUserData, t }) {
         </button>
       </div>
 
-      {/* Interruptor de pestañas */}
       <div style={styles.tabContainer}>
         <button type="button" onClick={() => setActiveTab('withdraw')} style={styles.tabBtn(activeTab === 'withdraw')}>
           {tr('bank_tab_withdraw', 'SOLICITAR RETIRO')}
@@ -478,26 +531,72 @@ export default function WalletTab({ userData, setUserData, t }) {
             </div>
           </div>
 
-          <label style={styles.label}>{tr('bank_wd_address_label', 'Billetera TON Destino')}</label>
-          <input
-            style={{
-              ...styles.input,
-              background: walletIsLocked ? 'rgba(14, 21, 28, 0.75)' : '#0E151C',
-              color: walletIsLocked ? '#94A3B8' : '#F3F4F6'
-            }}
-            placeholder={tr('bank_wd_address_placeholder', 'UQDgJUo4Ycvd9Q...')}
-            value={withdrawAddress}
-            onChange={(e) => !walletIsLocked && setWithdrawAddress(e.target.value)}
-            disabled={walletIsLocked}
-          />
-          {walletIsLocked && (
-            <div style={{ color: '#D4AF7A', fontSize: '11px', fontWeight: '600', marginTop: '-8px', marginBottom: '14px' }}>
-              {tr('bank_wd_locked', 'Dirección bloqueada por seguridad. Contacta a soporte para cambios.')}
-            </div>
+          <label style={styles.label}>Método de Retiro</label>
+          <div style={{ display: 'flex', gap: '8px', marginBottom: '14px' }}>
+            <button type="button" onClick={() => setWithdrawMethod('ton')} style={styles.choiceBtn(withdrawMethod === 'ton')}>
+              TON
+            </button>
+            <button type="button" onClick={() => setWithdrawMethod('cup')} style={styles.choiceBtn(withdrawMethod === 'cup')}>
+              CUP
+            </button>
+          </div>
+
+          {withdrawMethod === 'ton' ? (
+            <>
+              <label style={styles.label}>{tr('bank_wd_address_label', 'Billetera TON Destino')}</label>
+              <input
+                style={{
+                  ...styles.input,
+                  background: walletIsLocked ? 'rgba(14, 21, 28, 0.75)' : '#0E151C',
+                  color: walletIsLocked ? '#94A3B8' : '#F3F4F6'
+                }}
+                placeholder={tr('bank_wd_address_placeholder', 'UQDgJUo4Ycvd9Q...')}
+                value={withdrawAddress}
+                onChange={(e) => !walletIsLocked && setWithdrawAddress(e.target.value)}
+                disabled={walletIsLocked}
+              />
+              {walletIsLocked && (
+                <div style={{ color: '#D4AF7A', fontSize: '11px', fontWeight: '600', marginTop: '-8px', marginBottom: '14px' }}>
+                  {tr('bank_wd_locked', 'Dirección bloqueada por seguridad. Contacta a soporte para cambios.')}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <label style={styles.label}>Destino en CUP</label>
+              <div style={{ display: 'flex', gap: '8px', marginBottom: '14px' }}>
+                <button
+                  type="button"
+                  onClick={() => setCupChannel('mitransfer')}
+                  style={styles.choiceBtn(cupChannel === 'mitransfer')}
+                >
+                  Monedero MiTransfer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCupChannel('card')}
+                  style={styles.choiceBtn(cupChannel === 'card')}
+                >
+                  Tarjeta
+                </button>
+              </div>
+
+              <label style={styles.label}>
+                {cupChannel === 'mitransfer' ? 'Número de Monedero (8 dígitos, inicia en 5 o 6)' : 'Número de Tarjeta (16 dígitos)'}
+              </label>
+              <input
+                type="text"
+                inputMode={cupChannel === 'mitransfer' ? 'numeric' : 'text'}
+                style={styles.input}
+                placeholder={cupChannel === 'mitransfer' ? '52038338 o 64512309' : '9204 1299 7003 3272'}
+                value={cupDestination}
+                onChange={(e) => setCupDestination(e.target.value)}
+              />
+            </>
           )}
 
           <label style={styles.label}>{tr('bank_wd_amount_label', 'Monto a liquidar ($TGM)')}</label>
-          <div style={{ display: 'flex', gap: '8px', marginBottom: '18px' }}>
+          <div style={{ display: 'flex', gap: '8px', marginBottom: '14px' }}>
             <input
               type="text"
               inputMode="decimal"
@@ -523,6 +622,33 @@ export default function WalletTab({ userData, setUserData, t }) {
               {tr('bank_btn_max', 'MÁX')}
             </button>
           </div>
+
+          {withdrawMethod === 'cup' && (
+            <div
+              style={{
+                background: '#0E151C',
+                border: goldBorder,
+                borderRadius: '14px',
+                padding: '12px 14px',
+                marginBottom: '16px',
+                fontSize: '12px',
+                color: '#94A3B8'
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '5px' }}>
+                <span>Tasa actual:</span>
+                <strong style={{ color: '#F3F4F6' }}>1 USD = {cupRate.toLocaleString('en-US')} CUP</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '5px' }}>
+                <span>Comisión ({cupChannel === 'card' ? '0.5%' : 'Fija 1 CUP'}):</span>
+                <strong style={{ color: '#D4AF7A' }}>{cupFee.toFixed(2)} CUP</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid rgba(212, 175, 122, 0.2)', paddingTop: '6px' }}>
+                <span>A recibir:</span>
+                <strong style={{ color: '#E2C290', fontSize: '13px' }}>{netCup.toFixed(2)} CUP</strong>
+              </div>
+            </div>
+          )}
 
           <div
             style={{
