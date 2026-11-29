@@ -1,7 +1,7 @@
 import { supabase } from '../utils/supabase.js';
 import { sendTonAutomated } from '../utils/blockchain.js';
 import { extractTelegramUsername, checkAdminStatusDetailed, ADMIN_IDS, BOT_TOKEN, notifyAdmin } from '../utils/telegram.js';
- 
+
 const DEFAULT_CUP_RATE = 1000;
 const round4 = (n) => Number(Number(n).toFixed(4));
 const round2 = (n) => Number(Number(n).toFixed(2));
@@ -11,6 +11,11 @@ const escapeHtml = (str) => String(str ?? '')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+
+const isCupWithdrawal = (w) => {
+    const addr = String(w?.wallet_address || '').trim();
+    return w?.method === 'cup' || /^[56]\d{7}$/.test(addr) || /^\d{16}$/.test(addr);
+};
 
 async function atomicAddBalance(userId, deltaBalance, deltaTotalEarnings = 0) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -70,10 +75,13 @@ async function sendBroadcastOne(chatId, { text, photo, parseMode, reply_markup }
 
 async function sendPhotoBase64(chatId, base64Data, fileName = 'comprobante_pagosmovil.jpg', caption = '') {
     if (!chatId || !base64Data || !BOT_TOKEN) return false;
-    const buffer = Buffer.from(base64Data, 'base64');
+    const cleanBase64 = String(base64Data).includes(',')
+        ? String(base64Data).split(',')[1]
+        : String(base64Data);
+    const bytes = Uint8Array.from(Buffer.from(cleanBase64, 'base64'));
     const formData = new FormData();
     formData.append('chat_id', String(chatId));
-    formData.append('photo', new Blob([buffer], { type: 'image/jpeg' }), fileName);
+    formData.append('photo', new Blob([bytes], { type: 'image/jpeg' }), fileName);
     if (caption) {
         formData.append('caption', caption);
         formData.append('parse_mode', 'HTML');
@@ -83,7 +91,11 @@ async function sendPhotoBase64(chatId, base64Data, fileName = 'comprobante_pagos
         method: 'POST',
         body: formData
     });
-    return res.ok;
+    if (!res.ok) {
+        console.error('Error en sendPhotoBase64:', await res.text().catch(() => ''));
+        return false;
+    }
+    return true;
 }
 
 export async function handleAdminActions(action, targetId, reqBody, verifiedUserId) {
@@ -251,20 +263,23 @@ export async function handleAdminActions(action, targetId, reqBody, verifiedUser
         if (readError) return { status: 500, body: { success: false, error: `Fallo BD: ${readError.message}` } };
         if (!withdrawal) return { status: 404, body: { success: false, error: 'Retiro no encontrado.' } };
         if (withdrawal.status === 'completed') return { status: 400, body: { success: false, error: 'Ya pagado.' } };
-        if (withdrawal.status !== 'pending') {
+
+        const isCup = isCupWithdrawal(withdrawal);
+        const allowedStatuses = isCup ? ['pending', 'manual_review'] : ['pending'];
+        if (!allowedStatuses.includes(withdrawal.status)) {
             return { status: 400, body: { success: false, error: `El retiro está en estado "${withdrawal.status}". Verifica antes de tocarlo.` } };
         }
 
-        const isCup = withdrawal.method === 'cup';
         if (isCup && !proofImageBase64) {
             return { status: 400, body: { success: false, error: 'Debes adjuntar la captura del SMS de Pagos Móvil para aprobar un retiro en CUP.' } };
         }
 
+        const prevStatus = withdrawal.status;
         const { data: claimed, error: claimError } = await supabase
             .from('withdrawals')
             .update({ status: 'processing' })
             .eq('id', withdrawalId)
-            .eq('status', 'pending')
+            .eq('status', prevStatus)
             .select('id');
 
         if (claimError) return { status: 500, body: { success: false, error: `Fallo BD: ${claimError.message}` } };
