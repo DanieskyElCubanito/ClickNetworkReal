@@ -126,7 +126,50 @@ export async function handleTaskActions(action, targetId, reqBody) {
                 verification: checked ? 'membership_checked' : 'not_verified',
             };
         });
-        return { status: 200, body: { success: true, tasks: mappedTasks } };
+
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const { data: recentLogs } = await supabase
+            .from('history_logs')
+            .select('created_at, title')
+            .eq('user_id', targetId)
+            .ilike('title', '%Racha%')
+            .order('created_at', { ascending: false })
+            .limit(14);
+
+        const claimedDays = new Set((recentLogs || []).map(r => String(r.created_at || '').slice(0, 10)));
+        const gigaPubClaimed = claimedDays.has(todayStr);
+
+        let streakCount = 0;
+        const cursor = new Date(`${todayStr}T00:00:00.000Z`);
+        if (!gigaPubClaimed) {
+            cursor.setUTCDate(cursor.getUTCDate() - 1);
+        }
+        while (streakCount < 7) {
+            const key = cursor.toISOString().slice(0, 10);
+            if (claimedDays.has(key)) {
+                streakCount += 1;
+                cursor.setUTCDate(cursor.getUTCDate() - 1);
+            } else {
+                break;
+            }
+        }
+
+        const activeDay = gigaPubClaimed
+            ? Math.max(1, Math.min(7, streakCount || 1))
+            : Math.min(7, (streakCount || 0) + 1);
+        const streakRewardTgm = activeDay;
+
+        return {
+            status: 200,
+            body: {
+                success: true,
+                tasks: mappedTasks,
+                gigaPubClaimed,
+                streakCount: activeDay,
+                streakDay: activeDay,
+                streakRewardTgm
+            }
+        };
     }
 
     if (action === 'complete-task') {
