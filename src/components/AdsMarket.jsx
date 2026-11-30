@@ -100,6 +100,10 @@ export default function AdsMarket({ props }) {
       ? websites
       : botsAndApps;
 
+  const todayKey = userData?.id ? `gigapub_claimed_${new Date().toISOString().slice(0, 10)}_${userData.id}` : '';
+  const localClaimed = todayKey ? localStorage.getItem(todayKey) === 'true' : false;
+  const gigaClaimed = taskStatus['gigapub_daily'] === 'completed' || localClaimed;
+
   const rawStreak = Number(userData?.streak_day ?? userData?.streak_count ?? 1);
   const streakCount = Number.isFinite(rawStreak) && rawStreak >= 1 ? Math.min(7, Math.floor(rawStreak)) : 1;
 
@@ -108,10 +112,6 @@ export default function AdsMarket({ props }) {
     Number.isFinite(serverRewardTgm) && serverRewardTgm > 0
       ? Number(serverRewardTgm.toFixed(2))
       : streakCount;
-
-  const todayKey = userData?.id ? `gigapub_claimed_${new Date().toISOString().slice(0, 10)}_${userData.id}` : '';
-  const localClaimed = todayKey ? localStorage.getItem(todayKey) === 'true' : false;
-  const gigaClaimed = taskStatus['gigapub_daily'] === 'completed' || localClaimed;
 
   const displayName =
     userData?.username && userData.username !== 'Usuario'
