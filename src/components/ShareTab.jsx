@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import toast, { Toaster } from 'react-hot-toast';
 import { botApi } from '../api/botApi';
 import WebApp from '@twa-dev/sdk';
@@ -115,43 +115,70 @@ const modernStyles = {
 
 function ShareTab({ stats, userId, totalReferralEarnings, t }) {
   const [referralsList, setReferralsList] = useState(stats?.referralsList || []);
-  const [earnings, setEarnings] = useState(totalReferralEarnings || stats?.c1 || 0);
+  const [earnings, setEarnings] = useState(totalReferralEarnings ?? stats?.c1 ?? 0);
   const [loading, setLoading] = useState(false);
 
   const [sysPercent, setSysPercent] = useState(20);
   const [sysBonus, setSysBonus] = useState(5);
 
-  useEffect(() => {
-    if (userId) fetchReferrals();
-  }, [userId]);
-
-  const fetchReferrals = async () => {
+  const fetchReferrals = useCallback(async () => {
     setLoading(true);
     try {
       const data = await botApi.getReferrals();
       if (data && data.success) {
-        setReferralsList(data.referrals || []);
-        setEarnings(data.earnings || 0);
+        setReferralsList(Array.isArray(data.referrals) ? data.referrals : []);
+        setEarnings(data.earnings ?? 0);
 
-        if (data.sys_percent !== undefined) setSysPercent(Number(data.sys_percent));
-        if (data.sys_bonus !== undefined) setSysBonus(Number(data.sys_bonus));
+        if (data.sys_percent !== undefined && Number.isFinite(Number(data.sys_percent))) {
+          setSysPercent(Number(data.sys_percent));
+        }
+        if (data.sys_bonus !== undefined && Number.isFinite(Number(data.sys_bonus))) {
+          setSysBonus(Number(data.sys_bonus));
+        }
       }
     } catch {
       console.error('Error fetching referrals.');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (userId) fetchReferrals();
+  }, [userId, fetchReferrals]);
 
   const n1 = referralsList.length;
 
-  const activeCount = referralsList.filter(
-    r => r.is_human && Number(r.total_earnings || 0) >= MIN_REFERRAL_USD
-  ).length;
-  const fraudCount = referralsList.filter(r => !r.is_human).length;
-  const pendingCount = n1 - activeCount - fraudCount;
+  const enrichedReferrals = referralsList.map((ref) => {
+    const isHuman = Boolean(ref.is_human);
+    const childTotalUSDT = Number(ref.total_earnings || 0);
+    const isActive = isHuman && childTotalUSDT >= MIN_REFERRAL_USD;
 
-  const tgmEarnings = Number((Number(earnings) * 1000).toFixed(2));
+    let generatedTotalUSDT = childTotalUSDT * (sysPercent / 100);
+    if (isActive) {
+      generatedTotalUSDT += sysBonus / 1000;
+    }
+    const generatedTGM = isActive ? Number((generatedTotalUSDT * 1000).toFixed(2)) : 0;
+
+    return {
+      ...ref,
+      isHuman,
+      childTotalUSDT,
+      isActive,
+      generatedTGM
+    };
+  });
+
+  const activeCount = enrichedReferrals.filter((r) => r.isActive).length;
+  const fraudCount = enrichedReferrals.filter((r) => !r.isHuman).length;
+  const pendingCount = Math.max(0, n1 - activeCount - fraudCount);
+
+  const backendTgmEarnings = Number((Number(earnings || 0) * 1000).toFixed(2));
+  const computedTeamTgm = Number(
+    enrichedReferrals.reduce((acc, item) => acc + item.generatedTGM, 0).toFixed(2)
+  );
+  const tgmEarnings = Math.max(backendTgmEarnings, computedTeamTgm);
+
   const inviteLink = `https://t.me/TeleGemAds_bot/app?startapp=${userId}`;
 
   const handleCopy = () => {
@@ -284,18 +311,8 @@ function ShareTab({ stats, userId, totalReferralEarnings, t }) {
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', maxHeight: '340px', overflowY: 'auto', paddingRight: '2px' }}>
-            {referralsList.map((ref, idx) => {
+            {enrichedReferrals.map((ref, idx) => {
               const avatarLetter = ref.username ? ref.username.charAt(0).toUpperCase() : 'U';
-              const childTotalUSDT = Number(ref.total_earnings || 0);
-
-              let generatedTotalUSDT = childTotalUSDT * (sysPercent / 100);
-              if (childTotalUSDT >= MIN_REFERRAL_USD) {
-                generatedTotalUSDT += sysBonus / 1000;
-              }
-              const generatedTGM = Number((generatedTotalUSDT * 1000).toFixed(2));
-
-              const isHuman = ref.is_human;
-              const isActive = isHuman && childTotalUSDT >= MIN_REFERRAL_USD;
 
               return (
                 <div key={ref.id || idx} style={modernStyles.refItem}>
@@ -305,11 +322,11 @@ function ShareTab({ stats, userId, totalReferralEarnings, t }) {
                         width: '38px',
                         height: '38px',
                         borderRadius: '11px',
-                        background: isHuman && isActive ? champagneGrad : '#141D26',
+                        background: ref.isActive ? champagneGrad : '#141D26',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        color: isHuman && isActive ? '#0E151C' : '#E2C290',
+                        color: ref.isActive ? '#0E151C' : '#E2C290',
                         fontWeight: '800',
                         fontSize: '15px',
                         border: goldBorder,
@@ -329,8 +346,8 @@ function ShareTab({ stats, userId, totalReferralEarnings, t }) {
                   </div>
 
                   <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                    {isHuman ? (
-                      isActive ? (
+                    {ref.isHuman ? (
+                      ref.isActive ? (
                         <span style={{ color: '#0E151C', fontSize: '10px', fontWeight: '800', background: champagneGrad, padding: '4px 8px', borderRadius: '7px' }}>
                           ACTIVO
                         </span>
@@ -345,9 +362,9 @@ function ShareTab({ stats, userId, totalReferralEarnings, t }) {
                       </span>
                     )}
 
-                    {isHuman && isActive && (
+                    {ref.isActive && (
                       <div style={{ color: '#E2C290', fontSize: '12px', fontWeight: '900', marginTop: '6px' }}>
-                        +{generatedTGM} $TGM
+                        +{ref.generatedTGM} $TGM
                       </div>
                     )}
                   </div>
