@@ -8,13 +8,14 @@ const toPositive = (v) => {
   return Number.isFinite(n) && n > 0 ? n : null;
 };
 
-const round4 = (n) => Number(n.toFixed(4));
+const round4 = (n) => Number(Number(n).toFixed(4));
 
 const AD_DAILY_GOAL = 5;
 const AD_TITLE = '📺 Anuncio Visto';
 const AD_DESC = 'Visualización para retiro [AdView] | sin recompensa';
 
 const CHECKED_TYPES = ['group', 'channel', 'partner'];
+const MIN_REFERRAL_USD = 0.05; // 50 $TGM = 0.05 USD (1 USD = 1,000 $TGM)
 
 const startOfTodayUTC = () => {
   const d = new Date();
@@ -35,6 +36,78 @@ async function moveVault(userId, expected, delta) {
   if (error) return { ok: false, error: `Fallo BD: ${error.message}` };
   if (!data || data.length === 0) return { ok: false, error: 'Tu saldo cambió mientras se procesaba. Inténtalo de nuevo.' };
   return { ok: true, newBalance: next };
+}
+
+async function creditSponsorCommission(workerUserId, taskRewardUsdt) {
+  try {
+    const rewardNum = Number(taskRewardUsdt || 0);
+    if (!Number.isFinite(rewardNum) || rewardNum <= 0) return;
+
+    const { data: worker } = await supabase
+      .from('users')
+      .select('id, referred_by, is_human, total_earnings')
+      .eq('id', String(workerUserId))
+      .maybeSingle();
+
+    if (!worker?.referred_by || worker.is_human === false) return;
+
+    const sponsorId = String(worker.referred_by).trim();
+    if (!sponsorId || sponsorId === String(workerUserId)) return;
+
+    const { data: sysCfg } = await supabase
+      .from('system_settings')
+      .select('ref_percent, ref_bonus_gemas')
+      .eq('id', 1)
+      .maybeSingle();
+
+    const refPercent = Number(sysCfg?.ref_percent ?? 10);
+    const refBonusTgm = Number(sysCfg?.ref_bonus_gemas ?? 5);
+
+    const commissionUsdt = round4(rewardNum * (refPercent / 100));
+    const workerTotalUsdt = Number(worker.total_earnings || 0);
+    const prevWorkerTotalUsdt = Math.max(0, workerTotalUsdt - rewardNum);
+
+    // Bono único al cruzar el umbral de 50 $TGM (0.05 USD)
+    const crossedThreshold = prevWorkerTotalUsdt < MIN_REFERRAL_USD && workerTotalUsdt >= MIN_REFERRAL_USD;
+    const bonusUsdt = crossedThreshold && refBonusTgm > 0 ? round4(refBonusTgm / 1000) : 0;
+
+    const totalSponsorCredit = round4(commissionUsdt + bonusUsdt);
+    if (totalSponsorCredit <= 0) return;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { data: sponsor } = await supabase
+        .from('users')
+        .select('id, balance, referral_earnings')
+        .eq('id', sponsorId)
+        .maybeSingle();
+
+      if (!sponsor) return;
+
+      const curBal = Number(sponsor.balance || 0);
+      const curRef = Number(sponsor.referral_earnings || 0);
+      const nextBal = round4(curBal + totalSponsorCredit);
+      const nextRef = round4(curRef + totalSponsorCredit);
+
+      const { data: updated, error } = await supabase
+        .from('users')
+        .update({ balance: nextBal, referral_earnings: nextRef })
+        .eq('id', sponsorId)
+        .eq('balance', curBal)
+        .select('id');
+
+      if (!error && updated && updated.length > 0) {
+        await supabase.from('history_logs').insert([{
+          user_id: sponsorId,
+          title: '🤝 Comisión de Afiliado',
+          description: `Comisión (${refPercent}%)${bonusUsdt > 0 ? ` + Bono ${refBonusTgm} $TGM` : ''} por referido ID ${workerUserId}`,
+          amount: totalSponsorCredit
+        }]);
+        return;
+      }
+    }
+  } catch (err) {
+    console.error('Error acreditando comisión de referido:', err?.message || err);
+  }
 }
 
 export async function handleTaskActions(action, targetId, reqBody) {
@@ -79,28 +152,29 @@ export async function handleTaskActions(action, targetId, reqBody) {
         if (!result || result.ok !== true) {
             return { status: 400, body: { success: false, error: (result && result.error) || 'No se pudo completar la misión.' } };
         }
+
+        await creditSponsorCommission(targetId, result.reward);
+
         return { status: 200, body: { success: true, reward: result.reward, balance: result.balance } };
     }
 
     if (action === 'create-task') {
       const { type, title, url, bot_token, completions_total, reward, validation_code } = reqBody;
       const cleanUrl = String(url || '').trim();
-      
+
       const count = completions_total === undefined || completions_total === null ? 100 : Number(completions_total);
       if (!Number.isInteger(count) || count <= 0) return { status: 400, body: { success: false, error: 'Los cupos deben ser un entero mayor que 0.' } };
-      
+
       const rew = reward === undefined || reward === null ? 0.001 : toPositive(reward);
       if (rew === null) return { status: 400, body: { success: false, error: 'La recompensa debe ser mayor que 0.' } };
-      
+
       const totalCost = round4(count * rew * 1.30);
       if (!(totalCost > 0)) return { status: 400, body: { success: false, error: 'Costo de campaña inválido.' } };
 
-      // 🔥 BLINDAJE: Validación estricta de bots
       if (type === 'bot' && !cleanUrl.toLowerCase().includes('bot')) {
         return { status: 400, body: { success: false, error: 'Las URLs de Bots deben contener la palabra "bot".' } };
       }
 
-      // 🔥 BLINDAJE: Validación de permisos administrativos para canales y grupos
       if (CHECKED_TYPES.includes(type)) {
         const chatId = extractTelegramUsername(cleanUrl);
         if (!chatId) return { status: 400, body: { success: false, error: 'Enlace de Telegram inválido.' } };
@@ -124,7 +198,6 @@ export async function handleTaskActions(action, targetId, reqBody) {
     }
 
     if (action === 'watch-ad-progress') {
-        // 🔥 BLINDAJE: Delegamos a la transacción atómica
         const { data: result, error: rpcError } = await supabase.rpc('register_ad_view', {
             p_user_id: targetId,
             p_max_ads: AD_DAILY_GOAL,
@@ -137,7 +210,7 @@ export async function handleTaskActions(action, targetId, reqBody) {
         if (!result || result.ok !== true) {
             return { status: 400, body: { success: false, error: result?.error || 'No se pudo registrar la visita.', ads: result?.ads } };
         }
-        
+
         return { status: 200, body: { success: true, ads: result.ads, goal: result.goal } };
     }
 
