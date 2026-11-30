@@ -182,16 +182,34 @@ export async function handleAuthAndUserActions(action, targetId, targetUser, dev
 
         // 🔥 ECONOMÍA INSTITUCIONAL: Tokens ganados hoy (1 a 7 $TGM)
         const tgmGanados = Number(result.earned_gemas ?? result.earned ?? 1);
-        const rawDay = Number(result.streak_day ?? result.day);
-        const streakDay = Number.isInteger(rawDay) && rawDay >= 1 && rawDay <= 7 ? rawDay : null;
+        let rawDay = Number(result.streak_day ?? result.day);
+
+        if (!Number.isInteger(rawDay) || rawDay < 1 || rawDay > 7) {
+            const { data: recentLogs } = await supabase
+                .from('history_logs')
+                .select('created_at, title')
+                .eq('user_id', uid)
+                .ilike('title', '%Racha%')
+                .order('created_at', { ascending: false })
+                .limit(14);
+
+            const daysSet = new Set((recentLogs || []).map(r => String(r.created_at || '').slice(0, 10)));
+            let count = 0;
+            const cursor = new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`);
+            while (count < 7 && daysSet.has(cursor.toISOString().slice(0, 10))) {
+                count += 1;
+                cursor.setUTCDate(cursor.getUTCDate() - 1);
+            }
+            rawDay = Math.max(1, Math.min(7, count || Math.round(tgmGanados) || 1));
+        }
 
         return {
             status: 200,
             body: {
                 success: true,
                 // Mantenemos la llave "earned_gemas" para evitar romper la compatibilidad con el state de AdsTab.jsx
-                earned_gemas: tgmGanados.toFixed(2), 
-                streak_day: streakDay,
+                earned_gemas: tgmGanados.toFixed(2),
+                streak_day: rawDay,
                 balance: result.balance
             }
         };
