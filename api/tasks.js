@@ -49,11 +49,13 @@ async function creditSponsorCommission(workerUserId, taskRewardUsdt) {
       .eq('id', String(workerUserId))
       .maybeSingle();
 
-    // Validación estricta de referido válido
+    // Validación estricta de referido válido:
+    // 1) Tiene invitador, es humano y no está baneado
+    // 2) Ha acumulado al menos 50 $TGM (0.05 USD) en total_earnings
     if (!worker?.referred_by || worker.is_human === false || worker.is_banned === true) return;
 
     const workerTotalUsdt = Number(worker.total_earnings || 0);
-    if (workerTotalUsdt < MIN_REFERRAL_USD) return;
+    if (!Number.isFinite(workerTotalUsdt) || workerTotalUsdt < MIN_REFERRAL_USD) return;
 
     const sponsorId = String(worker.referred_by).trim();
     if (!sponsorId || sponsorId === String(workerUserId)) return;
@@ -67,9 +69,9 @@ async function creditSponsorCommission(workerUserId, taskRewardUsdt) {
     const refPercent = Number(sysCfg?.ref_percent ?? 10);
     const refBonusTgm = Number(sysCfg?.ref_bonus_gemas ?? 0);
 
-    if (!(refPercent > 0)) return;
+    if (!(refPercent > 0) && !(refBonusTgm > 0)) return;
 
-    const commissionUsdt = round4(rewardNum * (refPercent / 100));
+    const commissionUsdt = refPercent > 0 ? round4(rewardNum * (refPercent / 100)) : 0;
     const prevWorkerTotalUsdt = Math.max(0, workerTotalUsdt - rewardNum);
 
     // Bono único al cruzar el umbral de 50 $TGM (0.05 USD)
