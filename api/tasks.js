@@ -45,11 +45,15 @@ async function creditSponsorCommission(workerUserId, taskRewardUsdt) {
 
     const { data: worker } = await supabase
       .from('users')
-      .select('id, referred_by, is_human, total_earnings')
+      .select('id, referred_by, is_human, is_banned, total_earnings')
       .eq('id', String(workerUserId))
       .maybeSingle();
 
-    if (!worker?.referred_by || worker.is_human === false) return;
+    // Validación estricta de referido válido
+    if (!worker?.referred_by || worker.is_human === false || worker.is_banned === true) return;
+
+    const workerTotalUsdt = Number(worker.total_earnings || 0);
+    if (workerTotalUsdt < MIN_REFERRAL_USD) return;
 
     const sponsorId = String(worker.referred_by).trim();
     if (!sponsorId || sponsorId === String(workerUserId)) return;
@@ -61,10 +65,11 @@ async function creditSponsorCommission(workerUserId, taskRewardUsdt) {
       .maybeSingle();
 
     const refPercent = Number(sysCfg?.ref_percent ?? 10);
-    const refBonusTgm = Number(sysCfg?.ref_bonus_gemas ?? 5);
+    const refBonusTgm = Number(sysCfg?.ref_bonus_gemas ?? 0);
+
+    if (!(refPercent > 0)) return;
 
     const commissionUsdt = round4(rewardNum * (refPercent / 100));
-    const workerTotalUsdt = Number(worker.total_earnings || 0);
     const prevWorkerTotalUsdt = Math.max(0, workerTotalUsdt - rewardNum);
 
     // Bono único al cruzar el umbral de 50 $TGM (0.05 USD)
@@ -77,11 +82,11 @@ async function creditSponsorCommission(workerUserId, taskRewardUsdt) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const { data: sponsor } = await supabase
         .from('users')
-        .select('id, balance, referral_earnings')
+        .select('id, balance, referral_earnings, is_banned')
         .eq('id', sponsorId)
         .maybeSingle();
 
-      if (!sponsor) return;
+      if (!sponsor || sponsor.is_banned === true) return;
 
       const curBal = Number(sponsor.balance || 0);
       const curRef = Number(sponsor.referral_earnings || 0);
@@ -99,7 +104,7 @@ async function creditSponsorCommission(workerUserId, taskRewardUsdt) {
         await supabase.from('history_logs').insert([{
           user_id: sponsorId,
           title: '🤝 Comisión de Afiliado',
-          description: `Comisión (${refPercent}%)${bonusUsdt > 0 ? ` + Bono ${refBonusTgm} $TGM` : ''} por referido ID ${workerUserId}`,
+          description: `Comisión (${refPercent}%)${bonusUsdt > 0 ? ` + Bono ${refBonusTgm} $TGM` : ''} por referido válido ID ${workerUserId}`,
           amount: totalSponsorCredit
         }]);
         return;
